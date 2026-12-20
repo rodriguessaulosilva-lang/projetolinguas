@@ -1636,7 +1636,7 @@ function App() {
     var tryNext = function(lastErr){
       if(idx >= GEMINI_FAST_MODELS.length) return Promise.reject(lastErr || new Error("Nenhum modelo Gemini respondeu."));
       var entry = GEMINI_FAST_MODELS[idx++];
-      var genCfg = { temperature: 0.25, maxOutputTokens: 520 };
+      var genCfg = { temperature: 0.25, maxOutputTokens: 1400 };
       if(entry.level) genCfg.thinkingConfig = { thinkingLevel: entry.level };
       return fetchWithTimeout("https://generativelanguage.googleapis.com/v1beta/models/" + entry.id + ":generateContent", {
         method: "POST",
@@ -1645,7 +1645,7 @@ function App() {
           contents: [{ parts: [{ text: promptText }] }],
           generationConfig: genCfg
         })
-      }, 6500).then(function(res){
+      }, 12000).then(function(res){
         if(!res.ok){
           return res.text().then(function(txt){
             var err = new Error("HTTP " + res.status + ": " + txt.slice(0, 160));
@@ -1727,7 +1727,7 @@ function App() {
     };
   };
 
-  var runAiLookup = function(customTerm, dirOverride, langOverride){
+  var runAiLookup = function(customTerm, dirOverride, langOverride, keyOverride){
     var term = String(customTerm !== undefined ? customTerm : aiQuery).trim();
     var useDir = dirOverride || aiDir;
     var useLang = langOverride || aiLang;
@@ -1741,7 +1741,7 @@ function App() {
     pushAiHistory(term, useLang, useDir);
 
     var localHits = searchLocalVocab(term, useLang);
-    var activeKey = String(geminiKey||"").trim();
+    var activeKey = String(keyOverride !== undefined ? keyOverride : (geminiKey||"")).trim();
     var cacheKey = (activeKey ? "g:" : "f:") + useLang + ":" + useDir + ":" + term.toLowerCase();
     if(_aiCacheRef.current[cacheKey]){
       var cached = Object.assign({}, _aiCacheRef.current[cacheKey], { local: localHits });
@@ -4170,7 +4170,7 @@ function App() {
       h("div",{style:{maxWidth:1400,margin:"0 auto"}},
         h("div",{style:{display:"flex",alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",gap:6,marginBottom:6}},
           h("div",null,
-            h("div",{className:"app-title",style:{fontWeight:800,fontSize:17,color:T.accentLt}},"\u{1F30D} Projeto L\u00EDnguas ",h("span",{style:{fontSize:9,color:T.textMuted,fontWeight:400}},"v45")),
+            h("div",{className:"app-title",style:{fontWeight:800,fontSize:17,color:T.accentLt}},"\u{1F30D} Projeto L\u00EDnguas ",h("span",{style:{fontSize:9,color:T.textMuted,fontWeight:400}},"v46")),
             h("div",{className:"header-sub",style:{fontSize:10,color:T.textMuted}},"\u{1F464} "+profileName+" \u00B7 "+totalNotes+" anota\u00E7\u00F5es")
           ),
           h("div",{style:{display:"flex",gap:5,alignItems:"center"}},
@@ -6541,7 +6541,7 @@ function App() {
             ),
             h("div",{style:{display:"flex",gap:6,flexWrap:"wrap"}},
               h("input",{type:"password",value:aiKeyDraft,onChange:function(e){setAiKeyDraft(e.target.value)},placeholder:"Cole sua chave AIza...",style:{flex:1,minWidth:180,padding:"7px 10px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:T.text,fontSize:12,outline:"none"}}),
-              h("button",{onClick:function(){saveGeminiKey(aiKeyDraft);setAiShowKey(false);},style:{padding:"7px 12px",borderRadius:8,border:"none",background:"#22C55E",color:"#fff",cursor:"pointer",fontSize:11,fontWeight:700}},"Salvar"),
+              h("button",{onClick:function(){var k=String(aiKeyDraft||"").trim(); saveGeminiKey(k); _aiCacheRef.current={}; setAiShowKey(false); if(k && aiQuery && aiQuery.trim()){ setTimeout(function(){ runAiLookup(aiQuery.trim(), aiDir, aiLang, k); }, 30); }},style:{padding:"7px 12px",borderRadius:8,border:"none",background:"#22C55E",color:"#fff",cursor:"pointer",fontSize:11,fontWeight:700}},"Salvar"),
               geminiKey&&h("button",{onClick:function(){saveGeminiKey("");setAiShowKey(false);},style:{padding:"7px 10px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:"#EF4444",cursor:"pointer",fontSize:11,fontWeight:600}},"Remover")
             )
           ),
