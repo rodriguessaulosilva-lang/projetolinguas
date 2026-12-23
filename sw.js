@@ -1,5 +1,5 @@
-// Service worker do Projeto Línguas v47 — atualização automática + modo offline completo
-const CACHE = "linguas-v47";
+// Service worker do Projeto Línguas v48 — atualização automática + modo offline completo
+const CACHE = "linguas-v48";
 const SHELL = [
   "./",
   "./index.html",
