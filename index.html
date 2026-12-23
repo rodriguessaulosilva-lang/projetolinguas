@@ -1073,12 +1073,18 @@ function App() {
   const [readerPlayingIdx, setReaderPlayingIdx] = useState(-1);
   const [readerTrans, setReaderTrans] = useState({});
   const [readerSavedMsg, setReaderSavedMsg] = useState("");
+  const [readerShowNewList, setReaderShowNewList] = useState(true);
+  const [readerAddingWord, setReaderAddingWord] = useState("");
+  const [readerBatchBusy, setReaderBatchBusy] = useState(false);
+  const [readerAddedSession, setReaderAddedSession] = useState([]);
   const [readerSaved, setReaderSaved] = useState(function(){
     try { return JSON.parse(localStorage.getItem("linguas_reader_saved_v1")||"[]")||[]; } catch(e){ return []; }
   });
 
   // v43: Estúdio Interativo de Flashcards (5 modelos)
   const [fcStyle, setFcStyle] = useState("flip"); // flip | match | speed | write | learn
+  const [fcDifficulty, setFcDifficulty] = useState("hard"); // easy | medium | hard | insane
+  const [fcFlipTimeLeft, setFcFlipTimeLeft] = useState(null);
   const [fcDirection, setFcDirection] = useState("lang2pt"); // lang2pt | pt2lang | audio
   const [fcDeckSize, setFcDeckSize] = useState(20);
   const [fcAutoAudio, setFcAutoAudio] = useState(true);
@@ -1918,6 +1924,47 @@ function App() {
   };
 
   // === v44: Helpers de Extra Rico + Datamuse Grátis + Rotina Sonora ===
+  var quickImportReaderWord = function(wordStr, exampleSentence) {
+    var clean = String(wordStr||"").trim();
+    if(!clean) return Promise.resolve(null);
+    setReaderAddingWord(clean.toLowerCase());
+    return callFastFreeLookup(clean, lang, "toPt").then(function(r){
+      var pt = (r && r.translation && r.translation !== "\u2014") ? r.translation : clean;
+      var ex = exampleSentence || (r && r.examples && r.examples[0] ? r.examples[0].text : "");
+      var exPt = (r && r.examples && r.examples[0] ? r.examples[0].pt : "");
+      var catsForLang = (LD[lang] && LD[lang].cats && LD[lang].cats.length) ? LD[lang].cats : CATS;
+      var defCat = catsForLang.length ? catsForLang[0].id : "custom";
+      var extraStr = (r && r.phonetic ? r.phonetic + " \u00B7 " : "") + "Importada de Podcast/Leitor";
+      addCustomWord([0, clean, pt, ex, exPt, defCat, extraStr, ""], lang);
+      setReaderAddedSession(function(prev){ return prev.concat([[Date.now()+Math.floor(Math.random()*999), clean, pt, ex, exPt, defCat, extraStr, ""]]); });
+      setReaderAddingWord("");
+      setReaderSavedMsg("\u2705 \"" + clean + "\" (" + pt + ") adicionada ao Vocabul\u00E1rio!");
+      setTimeout(function(){ setReaderSavedMsg(""); }, 2600);
+      return true;
+    }).catch(function(){
+      setReaderAddingWord("");
+      return false;
+    });
+  };
+
+  var batchImportReaderWords = function(items) {
+    if(readerBatchBusy || !items || !items.length) return;
+    setReaderBatchBusy(true);
+    var slice = items.slice(0, 10);
+    var i = 0;
+    var next = function(){
+      if(i >= slice.length){
+        setReaderBatchBusy(false);
+        setReaderSavedMsg("\u2705 " + slice.length + " palavras novas do podcast inclu\u00EDdas no Vocabul\u00E1rio!");
+        setTimeout(function(){ setReaderSavedMsg(""); }, 4000);
+        return;
+      }
+      var it = slice[i++];
+      quickImportReaderWord(it.word, it.sentence).then(function(){ setTimeout(next, 140); });
+    };
+    next();
+  };
+
   var normExtraKey = function(lg, wordStr) {
     return String(lg||lang) + ":" + String(wordStr||"").trim().toLowerCase();
   };
@@ -3674,7 +3721,28 @@ function App() {
     if(_quizTickRef.current){ clearInterval(_quizTickRef.current); _quizTickRef.current = null; }
   };
   var quizDiffLabel = function(d){
-    return d==="hard" ? "Dif\u00EDcil" : d==="medium" ? "M\u00E9dio" : "F\u00E1cil";
+    return d==="insane" ? "\u{1F480} Insano" : d==="hard" ? "\u{1F534} Dif\u00EDcil" : d==="medium" ? "\u{1F7E1} M\u00E9dio" : "\u{1F7E2} F\u00E1cil";
+  };
+  var rankWordsByDifficulty = function(pool, diff) {
+    if(diff !== "hard" && diff !== "insane") return pool.slice().sort(function(){ return Math.random() - 0.5; });
+    var scored = pool.map(function(w){
+      var st = getStatus(w[0]);
+      var srs = getSrs(w[0]);
+      var wLen = String(w[1]||"").length;
+      var sc = Math.random() * 18;
+      if(st === "review") sc += 55;
+      else if(!st) sc += 25;
+      else if(st === "learned") sc -= (diff === "insane" ? 38 : 22);
+      if(srs && srs.ease < 2.3) sc += 30;
+      if(wLen >= 8) sc += 22;
+      else if(wLen >= 6) sc += 10;
+      else if(wLen <= 4 && st === "learned") sc -= 18;
+      if(String(w[1]||"").indexOf(" ") >= 0 && !/^to\s+\w+$/i.test(String(w[1]||""))) sc += 18;
+      return {w:w, sc:sc};
+    });
+    scored.sort(function(a,b){ return b.sc - a.sc; });
+    var topSlice = scored.slice(0, Math.max(24, Math.ceil(scored.length * (diff === "insane" ? 0.45 : 0.65))));
+    return topSlice.map(function(x){ return x.w; }).sort(function(){ return Math.random() - 0.5; });
   };
   var quizModeLabel = function(mode) {
     var lm = LANG_META[lang];
@@ -3698,16 +3766,16 @@ function App() {
     var available = pool.filter(function(w){ return w[1] && w[2] && history.indexOf(w[0]) < 0; });
     if(available.length < 4) available = pool.filter(function(w){ return w[1] && w[2]; });
     if(available.length < 4) { setQuizQ(null); setQuizTimeLeft(null); return; }
-    var idx = Math.floor(Math.random()*available.length);
-    var correct = available[idx];
+    var rankedAvail = rankWordsByDifficulty(available, diff);
+    var correct = rankedAvail[0];
     var others = W.filter(function(w){
       return w[0]!==correct[0] && w[1] && w[2]
         && w[1].toLowerCase()!==correct[1].toLowerCase()
         && w[2].toLowerCase()!==correct[2].toLowerCase();
     });
-    var numDistractors = diff === "hard" ? 5 : 3;
+    var numDistractors = (diff === "hard" || diff === "insane") ? 5 : 3;
     var picked = [];
-    if(diff === "hard"){
+    if(diff === "hard" || diff === "insane"){
       var cFirst = String(correct[1]||"").toLowerCase().charAt(0);
       var cLen = String(correct[1]||"").length;
       var tier1 = others.filter(function(w){ return w[5]===correct[5] && (String(w[1]||"").toLowerCase().charAt(0)===cFirst || Math.abs(String(w[1]||"").length-cLen)<=2); }).sort(function(){return Math.random()-0.5;});
@@ -3742,7 +3810,7 @@ function App() {
     options.sort(function(){return Math.random()-0.5;});
     setQuizQ({word:correct, options:options, correctId:correct[0], mode:mode, diff:diff});
     setQuizAnswer(null);
-    var limit = diff === "hard" ? 10 : diff === "medium" ? 15 : null;
+    var limit = diff === "insane" ? 5 : diff === "hard" ? 8 : diff === "medium" ? 13 : null;
     setQuizTimeLeft(limit);
   };
   var finishQuizSession = function(scoreObj, missedArr, modeOverride) {
@@ -3860,29 +3928,42 @@ function App() {
     return days + " dias";
   };
 
-  var buildFcChoiceOpts = function(curCard, deckPool) {
+  var fcDiffSpec = function(d) {
+    if(d === "insane") return {id:"insane", label:"\u{1F480} Insano", color:"#EC4899", speedSec:30, lives:1, opts:6, matchPairs:9, matchPenalty:50, maxHints:0, hideEx:true, flipSec:4, desc:"1 vida \u00B7 3s \u00B7 6 op\u00E7\u00F5es \u00B7 0 dicas \u00B7 s\u00F3 palavras pesadas"};
+    if(d === "hard")   return {id:"hard",   label:"\u{1F534} Dif\u00EDcil", color:"#EF4444", speedSec:45, lives:2, opts:6, matchPairs:8, matchPenalty:30, maxHints:1, hideEx:true, flipSec:7, desc:"2 vidas \u00B7 4.5s \u00B7 6 op\u00E7\u00F5es \u00B7 1 dica \u00B7 timer no 3D"};
+    if(d === "medium") return {id:"medium", label:"\u{1F7E1} M\u00E9dio",  color:"#F59E0B", speedSec:60, lives:3, opts:4, matchPairs:6, matchPenalty:20, maxHints:2, hideEx:false, flipSec:null, desc:"3 vidas \u00B7 6s \u00B7 4 parecidas \u00B7 frente PT\u2192Idioma"};
+    return {id:"easy", label:"\u{1F7E2} F\u00E1cil", color:"#22C55E", speedSec:80, lives:3, opts:4, matchPairs:6, matchPenalty:0, maxHints:99, hideEx:false, flipSec:null, desc:"3 vidas \u00B7 8s \u00B7 4 op\u00E7\u00F5es \u00B7 dicas livres"};
+  };
+
+  var buildFcChoiceOpts = function(curCard, deckPool, diffOverride) {
     if(!curCard) return [];
-    var pool = (deckPool && deckPool.length >= 4 ? deckPool : W).filter(function(w){ return w[0] !== curCard[0]; });
+    var spec = fcDiffSpec(diffOverride || fcDifficulty);
+    var need = spec.opts - 1;
+    var pool = W.filter(function(w){ return w[0] !== curCard[0] && w[1] && w[2]; });
+    var cFirst = String(curCard[1]||"").toLowerCase().charAt(0);
+    var cLen = String(curCard[1]||"").length;
+    var veryClose = pool.filter(function(w){ return w[5] === curCard[5] && (String(w[1]||"").toLowerCase().charAt(0) === cFirst || Math.abs(String(w[1]||"").length - cLen) <= 2); });
     var sameCat = pool.filter(function(w){ return w[5] === curCard[5]; });
     var distractors = [];
     var used = {}; used[curCard[0]] = true;
     var pushFrom = function(arr) {
       var sh = arr.slice().sort(function(){ return Math.random() - 0.5; });
-      for(var i=0; i<sh.length && distractors.length < 3; i++){
+      for(var i=0; i<sh.length && distractors.length < need; i++){
         if(!used[sh[i][0]] && sh[i][2] !== curCard[2] && sh[i][1] !== curCard[1]){
           used[sh[i][0]] = true;
           distractors.push(sh[i]);
         }
       }
     };
-    pushFrom(sameCat);
-    if(distractors.length < 3) pushFrom(pool);
-    if(distractors.length < 3) pushFrom(W);
-    return [curCard].concat(distractors.slice(0,3)).sort(function(){ return Math.random() - 0.5; });
+    if(spec.id === "hard" || spec.id === "insane") pushFrom(veryClose);
+    if(distractors.length < need) pushFrom(sameCat);
+    if(distractors.length < need) pushFrom(pool);
+    return [curCard].concat(distractors.slice(0, need)).sort(function(){ return Math.random() - 0.5; });
   };
 
-  var buildFcMatchRound = function(deck, roundIdx) {
-    var chunk = deck.slice(roundIdx * 6, roundIdx * 6 + 6);
+  var buildFcMatchRound = function(deck, roundIdx, diffOverride) {
+    var pairs = fcDiffSpec(diffOverride || fcDifficulty).matchPairs;
+    var chunk = deck.slice(roundIdx * pairs, roundIdx * pairs + pairs);
     var tiles = [];
     chunk.forEach(function(w, idx){
       tiles.push({uid:"w_"+w[0]+"_"+roundIdx+"_"+idx, wid:w[0], side:"w", text:w[1], wordObj:w, matched:false});
@@ -3901,8 +3982,11 @@ function App() {
     }, 100);
   };
 
-  var pickLearnStep = function(card, idx, retryCount) {
+  var pickLearnStep = function(card, idx, retryCount, diffOverride) {
+    var d = diffOverride || fcDifficulty;
     if(retryCount > 0) return "write";
+    if(d === "insane") return (idx % 3 === 0) ? "audio" : "write";
+    if(d === "hard") return (idx % 2 === 0) ? "audio" : "write";
     var r = idx % 3;
     if(r === 0) return "choice";
     if(r === 1) return "audio";
@@ -3961,38 +4045,40 @@ function App() {
     }
     else { deck = W.slice(); label = "Todas"; }
 
-    var lim = activeStyle === "match" ? Math.max(6, Math.min(24, fcDeckSize || 18)) : (fcDeckSize || 20);
-    deck = deck.sort(function(){return Math.random()-0.5;}).slice(0, lim);
+    var dSpec = fcDiffSpec(fcDifficulty);
+    var lim = activeStyle === "match" ? Math.max(dSpec.matchPairs, Math.min(27, fcDeckSize || 18)) : (fcDeckSize || 20);
+    deck = rankWordsByDifficulty(deck, fcDifficulty).slice(0, lim);
     if(!deck.length) return;
 
     var mMeta = fcModeMeta(activeStyle);
     setFlashDeck(deck);
     setFlashIdx(0);
     setFlashFlipped(false);
-    setFlashSourceLabel(mMeta.icon + " " + mMeta.name + " \u00B7 " + label);
+    setFlashSourceLabel(mMeta.icon + " " + mMeta.name + " \u00B7 " + dSpec.label + " \u00B7 " + label);
     setFlashStats({known:0,review:0,learning:0,missed:[]});
     setFlashSummary(null);
     setFcSwipe({dx:0, active:false});
     setFcMatchErrors(0);
-    setFcSpeedLives(3);
+    setFcSpeedLives(dSpec.lives);
     setFcSpeedCombo(0);
     setFcSpeedMaxCombo(0);
-    setFcSpeedTime(60);
+    setFcSpeedTime(dSpec.speedSec);
     setFcSpeedAns(null);
     setFcWriteInput("");
     setFcWriteHint(0);
     setFcWriteAns(null);
     setFcRetryMap({});
     setFcRequeuedCount(0);
+    setFcFlipTimeLeft(activeStyle === "flip" ? dSpec.flipSec : null);
 
     if(activeStyle === "match") {
-      buildFcMatchRound(deck, 0);
+      buildFcMatchRound(deck, 0, fcDifficulty);
     } else if(activeStyle === "speed") {
-      setFcSpeedOpts(buildFcChoiceOpts(deck[0], deck));
+      setFcSpeedOpts(buildFcChoiceOpts(deck[0], deck, fcDifficulty));
     } else if(activeStyle === "learn") {
-      var st0 = pickLearnStep(deck[0], 0, 0);
+      var st0 = pickLearnStep(deck[0], 0, 0, fcDifficulty);
       setFcLearnStep(st0);
-      if(st0 !== "write") setFcSpeedOpts(buildFcChoiceOpts(deck[0], deck));
+      if(st0 !== "write") setFcSpeedOpts(buildFcChoiceOpts(deck[0], deck, fcDifficulty));
     }
   };
 
@@ -4052,6 +4138,7 @@ function App() {
     if(flashIdx < flashDeck.length - 1) {
       setFlashIdx(flashIdx + 1);
       setFlashFlipped(false);
+      setFcFlipTimeLeft(fcDiffSpec(fcDifficulty).flipSec);
     } else {
       finishFlashSession(nextStats, flashSourceLabel);
     }
@@ -4101,6 +4188,8 @@ function App() {
       setFcMatchWrong([first.uid, tile.uid]);
       setFcMatchSel(null);
       setFcMatchErrors(function(e){ return e + 1; });
+      var pen = fcDiffSpec(fcDifficulty).matchPenalty;
+      if(pen > 0) setFcMatchElapsed(function(prev){ return prev + pen; });
       var targetW = first.wordObj;
       updateSrs(targetW[0], 1);
       if(getStatus(targetW[0]) !== "review") setStatus(targetW[0], "review");
@@ -4150,8 +4239,8 @@ function App() {
         var ni = flashIdx + 1;
         setFlashIdx(ni);
         setFcSpeedAns(null);
-        setFcSpeedTime(60);
-        setFcSpeedOpts(buildFcChoiceOpts(flashDeck[ni], flashDeck));
+        setFcSpeedTime(fcDiffSpec(fcDifficulty).speedSec);
+        setFcSpeedOpts(buildFcChoiceOpts(flashDeck[ni], flashDeck, fcDifficulty));
       }
     }, delay);
   };
@@ -4258,6 +4347,16 @@ function App() {
       answerFcSpeed("__timeout__");
     }
   }, [fcSpeedTime]);
+
+  useEffect(function(){
+    if(tab !== "flashcards" || fcStyle !== "flip" || flashDeck.length === 0 || flashFlipped || fcFlipTimeLeft === null) return;
+    if(fcFlipTimeLeft <= 0) {
+      setFlashFlipped(true);
+      return;
+    }
+    var tid = setTimeout(function(){ setFcFlipTimeLeft(function(t){ return t !== null ? Math.max(0, t - 1) : null; }); }, 1000);
+    return function(){ clearTimeout(tid); };
+  }, [tab, fcStyle, flashDeck.length, flashFlipped, fcFlipTimeLeft]);
 
   useEffect(function(){
     if(tab !== "flashcards" || flashDeck.length === 0 || !flashDeck[flashIdx]) return;
@@ -4417,7 +4516,7 @@ function App() {
       h("div",{style:{maxWidth:1400,margin:"0 auto"}},
         h("div",{style:{display:"flex",alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",gap:6,marginBottom:6}},
           h("div",null,
-            h("div",{className:"app-title",style:{fontWeight:800,fontSize:17,color:T.accentLt}},"\u{1F30D} Projeto L\u00EDnguas ",h("span",{style:{fontSize:9,color:T.textMuted,fontWeight:400}},"v47")),
+            h("div",{className:"app-title",style:{fontWeight:800,fontSize:17,color:T.accentLt}},"\u{1F30D} Projeto L\u00EDnguas ",h("span",{style:{fontSize:9,color:T.textMuted,fontWeight:400}},"v48")),
             h("div",{className:"header-sub",style:{fontSize:10,color:T.textMuted}},"\u{1F464} "+profileName+" \u00B7 "+totalNotes+" anota\u00E7\u00F5es")
           ),
           h("div",{style:{display:"flex",gap:5,alignItems:"center"}},
@@ -5619,7 +5718,8 @@ function App() {
         var fcHistory = getActivityHistory().filter(function(a){return a.type==="flashcards";}).slice(0,5);
         var activeModeObj = fcModeMeta(fcStyle);
         var curCard = flashDeck[flashIdx] || null;
-        var totalMatchRounds = Math.max(1, Math.ceil(flashDeck.length / 6));
+        var curFcDiff = fcDiffSpec(fcDifficulty);
+        var totalMatchRounds = Math.max(1, Math.ceil(flashDeck.length / curFcDiff.matchPairs));
         var bestMatchSec = fcMatchBest[lang];
 
         var handleSwipeDown = function(e) {
@@ -5713,6 +5813,29 @@ function App() {
                 );
               })
             ),
+
+            // v48: Seletor de Nível de Dificuldade dos Flashcards
+            (function(){
+              var diffs = ["easy","medium","hard","insane"].map(fcDiffSpec);
+              var curD = fcDiffSpec(fcDifficulty);
+              return h("div",{style:{background:T.card,border:"1px solid "+curD.color+"55",borderRadius:12,padding:"10px 12px",marginBottom:12,textAlign:"left"}},
+                h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",gap:6,flexWrap:"wrap",marginBottom:6}},
+                  h("span",{style:{fontSize:11,fontWeight:800,color:T.text}},"N\u00EDvel de Dificuldade:"),
+                  h("span",{style:{fontSize:10,color:curD.color,fontWeight:700}},curD.desc)
+                ),
+                h("div",{style:{display:"grid",gridTemplateColumns:"repeat(4,minmax(0,1fr))",gap:6}},
+                  diffs.map(function(df){
+                    var on = fcDifficulty === df.id;
+                    return h("button",{key:df.id,onClick:function(){
+                      setFcDifficulty(df.id);
+                      if(df.id === "insane") setFcDirection("audio");
+                      else if(df.id === "hard" || df.id === "medium") setFcDirection("pt2lang");
+                      else setFcDirection("lang2pt");
+                    },style:{padding:"7px 4px",borderRadius:9,border:"2px solid "+(on?df.color:T.border),background:on?(df.color+"24"):T.bg,color:on?T.text:T.textSec,cursor:"pointer",fontSize:11,fontWeight:on?800:600}},df.label);
+                  })
+                )
+              );
+            })(),
 
             // Descrição + opções do modelo selecionado
             h("div",{style:{background:T.card,border:"1px solid "+activeModeObj.color+"55",borderRadius:12,padding:"10px 14px",marginBottom:14,textAlign:"left"}},
@@ -5819,10 +5942,11 @@ function App() {
 
             // ==================== MODO 3: REVISÃO RELÂMPAGO (SPEED) ====================
             if(fcStyle === "speed" && curCard) {
-              var pctBar = Math.max(0, Math.min(100, (fcSpeedTime / 60) * 100));
-              var barColor = fcSpeedTime > 30 ? "#22C55E" : fcSpeedTime > 15 ? "#F59E0B" : "#EF4444";
+              var maxT = curFcDiff.speedSec || 60;
+              var pctBar = Math.max(0, Math.min(100, (fcSpeedTime / maxT) * 100));
+              var barColor = pctBar > 50 ? "#22C55E" : pctBar > 25 ? "#F59E0B" : "#EF4444";
               var hearts = "";
-              for(var hi=0; hi<3; hi++) hearts += (hi < fcSpeedLives ? "\u2764\uFE0F" : "\u{1F5A4}");
+              for(var hi=0; hi<curFcDiff.lives; hi++) hearts += (hi < fcSpeedLives ? "\u2764\uFE0F" : "\u{1F5A4}");
               return h("div",null,
                 h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8,gap:8}},
                   h("span",{style:{fontSize:14,letterSpacing:2}},hearts),
@@ -5871,11 +5995,12 @@ function App() {
                     isRetryCard && h("span",{style:{fontSize:10,fontWeight:700,padding:"2px 8px",borderRadius:6,background:"rgba(245,158,11,0.2)",color:"#F59E0B"}},"\u{1F501} Voltou p/ dominar")
                   ),
                   h("div",{style:{fontSize:24,fontWeight:800,color:T.text,marginBottom:6}},curCard[2]),
-                  curCard[4] && h("div",{style:{fontSize:12,color:T.exPt,marginBottom:10}},"\u{1F1E7}\u{1F1F7} "+curCard[4]),
+                  !curFcDiff.hideEx && curCard[4] && h("div",{style:{fontSize:12,color:T.exPt,marginBottom:10}},"\u{1F1E7}\u{1F1F7} "+curCard[4]),
                   fcWriteHint > 0 && !fcWriteAns && h("div",{style:{fontFamily:"monospace",fontSize:17,fontWeight:800,letterSpacing:2,color:"#F59E0B",marginBottom:10}},formatMaskedHint(curCard[1], fcWriteHint)),
                   h("div",{style:{display:"flex",gap:6,justifyContent:"center",marginBottom:12,flexWrap:"wrap"}},
-                    h("button",{onClick:function(){speak(curCard[1],"fcwh_"+curCard[0]);},style:{padding:"5px 11px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:T.accentLt,cursor:"pointer",fontSize:11,fontWeight:600}},"\u{1F50A} Ouvir pista"),
-                    !fcWriteAns && h("button",{onClick:function(){setFcWriteHint(function(h0){return h0+1;});},style:{padding:"5px 11px",borderRadius:8,border:"1px solid #F59E0B66",background:T.card,color:"#F59E0B",cursor:"pointer",fontSize:11,fontWeight:700}},"\u{1F4A1} Dica de letra")
+                    !curFcDiff.hideEx && h("button",{onClick:function(){speak(curCard[1],"fcwh_"+curCard[0]);},style:{padding:"5px 11px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:T.accentLt,cursor:"pointer",fontSize:11,fontWeight:600}},"\u{1F50A} Ouvir pista"),
+                    !fcWriteAns && fcWriteHint < curFcDiff.maxHints && h("button",{onClick:function(){setFcWriteHint(function(h0){return h0+1;});},style:{padding:"5px 11px",borderRadius:8,border:"1px solid #F59E0B66",background:T.card,color:"#F59E0B",cursor:"pointer",fontSize:11,fontWeight:700}},"\u{1F4A1} Dica ("+(curFcDiff.maxHints>10?"livre":(curFcDiff.maxHints-fcWriteHint)+" rest.")+")"),
+                    curFcDiff.maxHints === 0 && h("span",{style:{fontSize:10,color:"#EC4899",fontWeight:700}},"\u{1F480} Modo Insano: sem dicas e sem \u00E1udio de pista")
                   ),
                   h("form",{onSubmit:function(e){e.preventDefault();submitFcWrite(false);},style:{display:"flex",gap:8,maxWidth:430,margin:"0 auto"}},
                     h("input",{ref:_fcWriteInputRef,type:"text",value:fcWriteInput,disabled:fcWriteAns!==null,onChange:function(e){setFcWriteInput(e.target.value);},placeholder:"Digite em "+LANG_META[lang].name+"...",autoComplete:"off",autoCapitalize:"none",style:{flex:1,padding:"12px 14px",borderRadius:10,border:"2px solid "+T.border,background:T.bg,color:T.text,fontSize:15,fontWeight:600,outline:"none"}}),
@@ -5931,6 +6056,7 @@ function App() {
             return h("div",null,
               h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10,gap:8,flexWrap:"wrap"}},
                 h("span",{style:{fontSize:12,color:T.textSec,fontWeight:700}},(flashIdx+1)+"/"+flashDeck.length+" \u00B7 \u2705 "+flashStats.known),
+                fcFlipTimeLeft !== null && !flashFlipped && h("span",{style:{padding:"2px 8px",borderRadius:7,background:fcFlipTimeLeft<=2?"#EF4444":"rgba(245,158,11,0.22)",color:fcFlipTimeLeft<=2?"#fff":"#F59E0B",fontSize:11,fontWeight:800}},"\u23F1\uFE0F "+fcFlipTimeLeft+"s"),
                 h("div",{style:{flex:1,minWidth:80,height:6,borderRadius:3,background:T.border}},
                   h("div",{style:{width:((flashIdx+1)/flashDeck.length*100)+"%",height:6,borderRadius:3,background:T.progressBar,transition:"width .3s"}})
                 ),
@@ -5950,7 +6076,7 @@ function App() {
                     fcDirection === "pt2lang" ? h("div",null,
                       h("div",{style:{fontSize:10,fontWeight:700,color:"#38BDF8",marginBottom:4}},"\u{1F1E7}\u{1F1F7} COMO SE DIZ EM "+LANG_META[lang].name.toUpperCase()+"?"),
                       h("div",{style:{fontSize:26,fontWeight:800,color:T.text,marginBottom:10}},curCard[2]),
-                      curCard[4] && h("div",{style:{fontSize:12,color:T.exPt,maxWidth:420}},curCard[4])
+                      !curFcDiff.hideEx && curCard[4] && h("div",{style:{fontSize:12,color:T.exPt,maxWidth:420}},curCard[4])
                     ) : fcDirection === "audio" ? h("div",null,
                       h("div",{style:{fontSize:11,fontWeight:700,color:"#A78BFA",marginBottom:10}},"\u{1F3A7} MODO S\u00D3 \u00C1UDIO \u2014 Ou\u00E7a e tente lembrar"),
                       h("div",{style:{display:"flex",gap:8,justifyContent:"center",marginBottom:10}},
@@ -6045,11 +6171,12 @@ function App() {
               h("span",{style:{fontSize:11,color:T.textMuted,alignSelf:"center"}},"Dificuldade:"),
               [
                 ["easy","\u{1F7E2} F\u00E1cil","4 op\u00E7\u00F5es \u00B7 sem tempo"],
-                ["medium","\u{1F7E1} M\u00E9dio","4 parecidas \u00B7 15s"],
-                ["hard","\u{1F534} Dif\u00EDcil","6 parecidas \u00B7 10s"]
+                ["medium","\u{1F7E1} M\u00E9dio","4 parecidas \u00B7 13s"],
+                ["hard","\u{1F534} Dif\u00EDcil","6 parecidas \u00B7 8s \u00B7 pesadas"],
+                ["insane","\u{1F480} Insano","6 parecidas \u00B7 5s \u00B7 casca grossa"]
               ].map(function(d){
                 var on = quizDifficulty===d[0];
-                var c = d[0]==="hard"?"#EF4444":d[0]==="medium"?"#F59E0B":"#22C55E";
+                var c = d[0]==="insane"?"#EC4899":d[0]==="hard"?"#EF4444":d[0]==="medium"?"#F59E0B":"#22C55E";
                 return h("button",{key:d[0],onClick:function(){setQuizDifficulty(d[0]);},title:d[2],style:{padding:"6px 12px",borderRadius:9,border:"2px solid "+(on?c:T.border),background:on?c+"22":T.card,color:on?T.text:T.textSec,cursor:"pointer",fontSize:12,fontWeight:on?800:500}},
                   h("div",null,d[1]),
                   h("div",{style:{fontSize:9,color:on?c:T.textMuted,marginTop:1}},d[2])
@@ -6158,25 +6285,32 @@ function App() {
             if(nk.length >= 2 && (!vocabMap[nk] || st === "learned")) vocabMap[nk] = st;
           });
         });
-        var uniqSeen = {}, cLearned = 0, cBank = 0, cNew = 0;
+        var uniqSeen = {}, newWordMap = {}, cLearned = 0, cBank = 0, cNew = 0;
         sentences.forEach(function(s){
           s.split(/\s+/).forEach(function(tok){
-            var nk = normToken(tok);
-            if(nk.length < 2 || uniqSeen[nk]) return;
+            var rawClean = tok.replace(/^[^a-zA-Z\u00C0-\u017F']+|[^a-zA-Z\u00C0-\u017F']+$/g,"");
+            var nk = normToken(rawClean);
+            if(nk.length < 2 || /^\d+$/.test(nk)) return;
+            if(!vocabMap[nk]) {
+              if(!newWordMap[nk]) newWordMap[nk] = { key:nk, word:rawClean.toLowerCase(), count:0, sentence:s };
+              newWordMap[nk].count++;
+            }
+            if(uniqSeen[nk]) return;
             uniqSeen[nk] = true;
             if(vocabMap[nk] === "learned") cLearned++;
             else if(vocabMap[nk]) cBank++;
             else cNew++;
           });
         });
+        var newWordsList = Object.keys(newWordMap).map(function(k){ return newWordMap[k]; }).sort(function(a,b){ return b.count - a.count || a.word.localeCompare(b.word); });
         var totalUniq = cLearned + cBank + cNew;
         var covPct = totalUniq ? Math.round(((cLearned + cBank) / totalUniq) * 100) : 0;
         var savedForLang = (readerSaved || []).filter(function(x){ return x.lang === lang; });
 
         return h("div",{style:{maxWidth:860,margin:"0 auto"}},
           h("div",{style:{marginBottom:12}},
-            h("h2",{style:{margin:"0 0 4px",fontSize:18,fontWeight:800,color:T.accentLt}},"\u{1F4F0} Leitor Interativo ("+LANG_META[lang].flag+" "+LANG_META[lang].label+")"),
-            h("div",{style:{fontSize:12,color:T.textSec}},"Cole qualquer not\u00EDcia, e-mail, artigo ou letra de m\u00FAsica. Clique em qualquer palavra para consultar no \u2728 Tutor IA e salvar no seu vocabul\u00E1rio.")
+            h("h2",{style:{margin:"0 0 4px",fontSize:18,fontWeight:800,color:T.accentLt}},"\u{1F4F0} Leitor & Transcri\u00E7\u00E3o de Podcasts ("+LANG_META[lang].flag+" "+LANG_META[lang].label+")"),
+            h("div",{style:{fontSize:12,color:T.textSec}},"Cole a transcri\u00E7\u00E3o de qualquer podcast, v\u00EDdeo ou artigo. O app lista automaticamente todas as palavras que ainda n\u00E3o existem no Projeto L\u00EDnguas para voc\u00EA estudar e importar em 1 clique.")
           ),
           readerSavedMsg&&h("div",{style:{textAlign:"center",fontSize:12,fontWeight:700,color:"#4ADE80",marginBottom:8}},readerSavedMsg),
 
@@ -6200,6 +6334,32 @@ function App() {
           ),
 
           sentences.length>0&&h("div",null,
+            // v48: Painel Automático de Palavras Novas do Podcast / Texto
+            newWordsList.length>0&&h("div",{style:{background:T.card,border:"1px solid rgba(139,92,246,0.45)",borderRadius:14,padding:14,marginBottom:12}},
+              h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",flexWrap:"wrap",gap:8,marginBottom:readerShowNewList?10:0}},
+                h("div",null,
+                  h("div",{style:{fontSize:13,fontWeight:800,color:"#C4B5FD"}},"\u{1F195} Palavras deste Podcast/Texto fora do Projeto ("+newWordsList.length+")"),
+                  h("div",{style:{fontSize:11,color:T.textSec}},"Ordenadas pelas que mais se repetem no epis\u00F3dio. Clique em + para traduzir e incluir no Vocabul\u00E1rio.")
+                ),
+                h("div",{style:{display:"flex",gap:6,flexWrap:"wrap"}},
+                  h("button",{disabled:readerBatchBusy,onClick:function(){batchImportReaderWords(newWordsList);},style:{padding:"6px 11px",borderRadius:8,border:"none",background:"linear-gradient(135deg,#6366F1,#8B5CF6)",color:"#fff",cursor:readerBatchBusy?"wait":"pointer",fontSize:11,fontWeight:700}},readerBatchBusy?"Importando...":"\u26A1 Incluir Top 10"),
+                  readerAddedSession.length>0&&h("button",{onClick:function(){setTab("flashcards");startFlashcards("missed",readerAddedSession);},style:{padding:"6px 11px",borderRadius:8,border:"none",background:"#16A34A",color:"#fff",cursor:"pointer",fontSize:11,fontWeight:700}},"\u{1F0CF} Estudar "+readerAddedSession.length+" Inclu\u00EDdas"),
+                  h("button",{onClick:function(){setReaderShowNewList(!readerShowNewList);},style:{padding:"5px 9px",borderRadius:8,border:"1px solid "+T.border,background:T.bg,color:T.textSec,cursor:"pointer",fontSize:11}},readerShowNewList?"Ocultar":"Mostrar")
+                )
+              ),
+              readerShowNewList&&h("div",{style:{display:"flex",flexWrap:"wrap",gap:6,maxHeight:210,overflowY:"auto",paddingTop:4}},
+                newWordsList.slice(0,80).map(function(nw){
+                  var busy = readerAddingWord === nw.key;
+                  return h("div",{key:nw.key,style:{display:"inline-flex",alignItems:"center",gap:4,background:T.bg,border:"1px solid rgba(139,92,246,0.35)",borderRadius:10,padding:"4px 7px",fontSize:11}},
+                    h("span",{onClick:function(){openAiModal(nw.word,"toPt");},title:"Abrir Extra Rico",style:{cursor:"pointer",fontWeight:700,color:T.text}},nw.word),
+                    nw.count>1&&h("span",{style:{fontSize:9,color:"#A78BFA",fontWeight:800}},nw.count+"x"),
+                    h("button",{disabled:busy,onClick:function(){quickImportReaderWord(nw.word, nw.sentence);},title:"Traduzir e adicionar ao Vocabul\u00E1rio",style:{padding:"2px 6px",borderRadius:6,border:"none",background:"#22C55E",color:"#fff",cursor:busy?"wait":"pointer",fontSize:10,fontWeight:800}},busy?"...":"+"),
+                    h("button",{onClick:function(){openAiModal(nw.word,"toPt");},title:"Ver Extra Rico",style:{padding:"2px 5px",borderRadius:6,border:"none",background:"rgba(99,102,241,0.25)",color:"#C4B5FD",cursor:"pointer",fontSize:10}},"\u2728")
+                  );
+                }),
+                newWordsList.length>80&&h("div",{style:{width:"100%",fontSize:10,color:T.textMuted,marginTop:4}},"Mostrando as 80 palavras novas mais frequentes de "+newWordsList.length+".")
+              )
+            ),
             // Coverage & Controls bar
             h("div",{style:{background:T.card,border:"1px solid "+T.border,borderRadius:14,padding:14,marginBottom:12}},
               h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",flexWrap:"wrap",gap:8,marginBottom:8}},
