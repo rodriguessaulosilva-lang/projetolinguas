@@ -1077,6 +1077,10 @@ function App() {
   const [readerAddingWord, setReaderAddingWord] = useState("");
   const [readerBatchBusy, setReaderBatchBusy] = useState(false);
   const [readerAddedSession, setReaderAddedSession] = useState([]);
+  const [podLinkUrl, setPodLinkUrl] = useState("");
+  const [podLinkBusy, setPodLinkBusy] = useState(false);
+  const [podLinkErr, setPodLinkErr] = useState("");
+  const [podLinkInfo, setPodLinkInfo] = useState(null); // {platform, title, summaryPt, ytSearchUrl, expressions}
   const [readerSaved, setReaderSaved] = useState(function(){
     try { return JSON.parse(localStorage.getItem("linguas_reader_saved_v1")||"[]")||[]; } catch(e){ return []; }
   });
@@ -1924,6 +1928,153 @@ function App() {
   };
 
   // === v44: Helpers de Extra Rico + Datamuse Grátis + Rotina Sonora ===
+  // === v49: Analisador de Link de Podcast (YouTube direto via Gemini + Spotify oEmbed + .srt/.txt) ===
+  var extractYouTubeId = function(urlStr) {
+    var s = String(urlStr || "").trim();
+    var m = s.match(/(?:youtube\.com\/(?:watch\?.*v=|embed\/|shorts\/|live\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/);
+    return m ? m[1] : null;
+  };
+
+  var callGeminiYoutubeTranscript = function(ytUrl, apiKey, targetLang) {
+    var langLabel = (LANG_META[targetLang] && LANG_META[targetLang].label) ? LANG_META[targetLang].label : targetLang;
+    var models = GEMINI_FAST_MODELS.slice();
+    var idx = 0;
+    var prompt = "Assista/ouça este vídeo ou podcast em " + langLabel + " e extraia o conteúdo para estudo de idiomas de um brasileiro.\n" +
+      "Responda APENAS JSON válido (sem markdown) neste formato:\n" +
+      "{\"title\":\"título curto do episódio\",\"summaryPt\":\"resumo em 2-3 frases em português sobre o tema do episódio\",\"transcript\":\"transcrição limpa e fiel das falas principais do episódio em " + langLabel + " (sem timestamps, separada em frases naturais com ponto final; priorize vocabulário rico e até ~900 palavras)\",\"expressions\":[{\"expr\":\"expressão ou phrasal verb marcante do episódio\",\"pt\":\"tradução natural em português\"}]}";
+
+    var tryNext = function(lastErr) {
+      if(idx >= models.length) return Promise.reject(lastErr || new Error("Nenhum modelo Gemini conseguiu ler o link do YouTube."));
+      var entry = models[idx++];
+      var genCfg = { temperature: 0.2, maxOutputTokens: 3200 };
+      if(entry.level) genCfg.thinkingConfig = { thinkingLevel: entry.level };
+      return fetchWithTimeout("https://generativelanguage.googleapis.com/v1beta/models/" + entry.id + ":generateContent", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+        body: JSON.stringify({
+          contents: [{
+            parts: [
+              { file_data: { file_uri: ytUrl } },
+              { text: prompt }
+            ]
+          }],
+          generationConfig: genCfg
+        })
+      }, 55000).then(function(res){
+        return res.json().then(function(j){
+          if(!res.ok){
+            var msg = (j && j.error && j.error.message) ? j.error.message : ("HTTP " + res.status);
+            var err = new Error(msg); err.status = res.status;
+            if(res.status === 400 || res.status === 401 || res.status === 403) throw err;
+            return tryNext(err);
+          }
+          var txt = (j && j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts)
+            ? j.candidates[0].content.parts.map(function(p){ return p.text || ""; }).join("\n").trim()
+            : "";
+          if(!txt) return tryNext(new Error("Resposta vazia do modelo."));
+          return { text: txt, model: entry.id };
+        });
+      }).catch(function(err){
+        if(err && (err.status === 401 || err.status === 403)) throw err;
+        return tryNext(err);
+      });
+    };
+    return tryNext(null);
+  };
+
+  var analyzePodcastLink = function() {
+    var raw = String(podLinkUrl || "").trim();
+    if(!raw || podLinkBusy) return;
+    setPodLinkErr("");
+    setPodLinkInfo(null);
+
+    var ytId = extractYouTubeId(raw);
+    if(ytId) {
+      var cleanYt = "https://www.youtube.com/watch?v=" + ytId;
+      var activeKey = String(geminiKey || "").trim();
+      if(!activeKey) {
+        setPodLinkErr("Para analisar links do YouTube automaticamente, ative sua chave gratuita do Gemini em ✨ Tutor IA → ⚙️ Chave Gemini.");
+        setShowAiModal(true);
+        setAiShowKey(true);
+        return;
+      }
+      setPodLinkBusy(true);
+      // Busca título via noembed em paralelo
+      var metaPromise = fetch("https://noembed.com/embed?url=" + encodeURIComponent(cleanYt))
+        .then(function(r){ return r.json(); }).catch(function(){ return {}; });
+
+      Promise.all([metaPromise, callGeminiYoutubeTranscript(cleanYt, activeKey, lang)]).then(function(arr){
+        var meta = arr[0] || {};
+        var gem = arr[1] || {};
+        var cleaned = String(gem.text || "").trim().replace(/^```json\s*/i,"").replace(/^```\s*/i,"").replace(/\s*```$/i,"").trim();
+        var m = cleaned.match(/\{[\s\S]*\}/);
+        var parsed = null;
+        if(m) { try { parsed = JSON.parse(m[0]); } catch(e){} }
+        var finalTitle = (meta.title || (parsed && parsed.title) || ("YouTube " + ytId));
+        var transcript = (parsed && parsed.transcript) ? String(parsed.transcript) : cleaned;
+        var summaryPt = (parsed && parsed.summaryPt) ? String(parsed.summaryPt) : "";
+        var exprs = (parsed && Array.isArray(parsed.expressions)) ? parsed.expressions.slice(0, 12) : [];
+
+        setReaderTitle("\u{1F399}\uFE0F " + finalTitle);
+        setReaderText(transcript);
+        setReaderTrans({});
+        setReaderShowNewList(true);
+        setPodLinkInfo({ platform:"youtube", title:finalTitle, summaryPt:summaryPt, expressions:exprs, model:gem.model });
+        setPodLinkBusy(false);
+        setReaderSavedMsg("\u2705 Podcast do YouTube transcrito e analisado! Veja abaixo as palavras fora do Projeto.");
+        setTimeout(function(){ setReaderSavedMsg(""); }, 5000);
+      }).catch(function(err){
+        setPodLinkBusy(false);
+        setPodLinkErr("N\u00E3o foi poss\u00EDvel ler este v\u00EDdeo do YouTube (" + (err && err.message ? err.message.slice(0, 130) : "erro") + "). Verifique se o v\u00EDdeo \u00E9 p\u00FAblico ou cole a transcri\u00E7\u00E3o manualmente abaixo.");
+      });
+      return;
+    }
+
+    if(/spotify\.com/i.test(raw)) {
+      setPodLinkBusy(true);
+      fetch("https://open.spotify.com/oembed?url=" + encodeURIComponent(raw))
+        .then(function(r){ return r.json(); })
+        .catch(function(){ return {}; })
+        .then(function(meta){
+          var epTitle = (meta && meta.title) ? String(meta.title) : "Epis\u00F3dio Spotify";
+          var ytSearchUrl = "https://www.youtube.com/results?search_query=" + encodeURIComponent(epTitle + " podcast");
+          setReaderTitle("\u{1F3A7} " + epTitle);
+          setPodLinkInfo({ platform:"spotify", title:epTitle, ytSearchUrl:ytSearchUrl, summaryPt:"", expressions:[] });
+          setPodLinkBusy(false);
+        });
+      return;
+    }
+
+    setPodLinkErr("Cole um link v\u00E1lido do YouTube (youtube.com / youtu.be) ou do Spotify (open.spotify.com).");
+  };
+
+  var handleImportSubtitleFile = function(ev) {
+    var file = ev && ev.target && ev.target.files && ev.target.files[0];
+    if(!file) return;
+    var rd = new FileReader();
+    rd.onload = function(){
+      var raw = String(rd.result || "");
+      // Limpa timestamps de .srt / .vtt
+      var cleaned = raw
+        .replace(/^WEBVTT[^\n]*\n?/i, "")
+        .replace(/^\d+\s*$/gm, "")
+        .replace(/\d{2}:\d{2}:\d{2}[.,]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[.,]\d{3}[^\n]*/g, "")
+        .replace(/<[^>]+>/g, "")
+        .replace(/\n{2,}/g, " ")
+        .replace(/\n/g, " ")
+        .replace(/\s{2,}/g, " ")
+        .trim();
+      setReaderTitle("\u{1F4C4} " + file.name.replace(/\.(srt|vtt|txt)$/i, ""));
+      setReaderText(cleaned);
+      setReaderTrans({});
+      setReaderShowNewList(true);
+      setReaderSavedMsg("\u2705 Arquivo importado! Veja abaixo todas as palavras fora do Projeto.");
+      setTimeout(function(){ setReaderSavedMsg(""); }, 4000);
+    };
+    rd.readAsText(file, "utf-8");
+    ev.target.value = "";
+  };
+
   var quickImportReaderWord = function(wordStr, exampleSentence) {
     var clean = String(wordStr||"").trim();
     if(!clean) return Promise.resolve(null);
@@ -4516,7 +4667,7 @@ function App() {
       h("div",{style:{maxWidth:1400,margin:"0 auto"}},
         h("div",{style:{display:"flex",alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",gap:6,marginBottom:6}},
           h("div",null,
-            h("div",{className:"app-title",style:{fontWeight:800,fontSize:17,color:T.accentLt}},"\u{1F30D} Projeto L\u00EDnguas ",h("span",{style:{fontSize:9,color:T.textMuted,fontWeight:400}},"v48")),
+            h("div",{className:"app-title",style:{fontWeight:800,fontSize:17,color:T.accentLt}},"\u{1F30D} Projeto L\u00EDnguas ",h("span",{style:{fontSize:9,color:T.textMuted,fontWeight:400}},"v49")),
             h("div",{className:"header-sub",style:{fontSize:10,color:T.textMuted}},"\u{1F464} "+profileName+" \u00B7 "+totalNotes+" anota\u00E7\u00F5es")
           ),
           h("div",{style:{display:"flex",gap:5,alignItems:"center"}},
@@ -6313,6 +6464,46 @@ function App() {
             h("div",{style:{fontSize:12,color:T.textSec}},"Cole a transcri\u00E7\u00E3o de qualquer podcast, v\u00EDdeo ou artigo. O app lista automaticamente todas as palavras que ainda n\u00E3o existem no Projeto L\u00EDnguas para voc\u00EA estudar e importar em 1 clique.")
           ),
           readerSavedMsg&&h("div",{style:{textAlign:"center",fontSize:12,fontWeight:700,color:"#4ADE80",marginBottom:8}},readerSavedMsg),
+
+          // v49: Analisador por Link do YouTube ou Spotify + Upload .srt/.txt
+          h("div",{style:{background:"linear-gradient(135deg,rgba(99,102,241,0.14),rgba(14,165,233,0.1))",border:"1px solid rgba(99,102,241,0.45)",borderRadius:14,padding:14,marginBottom:12}},
+            h("div",{style:{fontSize:13,fontWeight:800,color:T.accentLt,marginBottom:4}},"\u{1F399}\uFE0F Analisar Podcast ou V\u00EDdeo por Link (YouTube / Spotify)"),
+            h("div",{style:{fontSize:11,color:T.textSec,marginBottom:8}},"Cole um link p\u00FAblico do ",h("strong",null,"YouTube")," para o Gemini transcrever e listar automaticamente todas as palavras que faltam no Projeto L\u00EDnguas (ou cole do ",h("strong",null,"Spotify")," para puxar o epis\u00F3dio)."),
+            h("div",{style:{display:"flex",gap:6,flexWrap:"wrap"}},
+              h("input",{value:podLinkUrl,onChange:function(e){setPodLinkUrl(e.target.value);},onKeyDown:function(e){if(e.key==="Enter") analyzePodcastLink();},placeholder:"https://www.youtube.com/watch?v=... ou https://open.spotify.com/episode/...",style:{flex:1,minWidth:210,padding:"9px 12px",borderRadius:10,border:"1px solid "+T.border,background:T.bg,color:T.text,fontSize:12,outline:"none"}}),
+              h("button",{disabled:podLinkBusy||!podLinkUrl.trim(),onClick:analyzePodcastLink,style:{padding:"9px 15px",borderRadius:10,border:"none",background:podLinkBusy?"#475569":"linear-gradient(135deg,#6366F1,#0EA5E9)",color:"#fff",cursor:podLinkBusy?"wait":"pointer",fontSize:12,fontWeight:800,whiteSpace:"nowrap"}},podLinkBusy?"\u2728 Transcrevendo...":"\u{1F50D} Analisar Link"),
+              h("label",{title:"Importar arquivo de legenda ou transcri\u00E7\u00E3o (.txt, .srt, .vtt)",style:{padding:"9px 11px",borderRadius:10,border:"1px solid "+T.border,background:T.card,color:T.textSec,cursor:"pointer",fontSize:11,fontWeight:700,display:"inline-flex",alignItems:"center"}},
+                "\u{1F4C1} .srt/.txt",
+                h("input",{type:"file",accept:".txt,.srt,.vtt",onChange:handleImportSubtitleFile,style:{display:"none"}})
+              )
+            ),
+            podLinkBusy&&h("div",{style:{marginTop:8,fontSize:11,color:"#93C5FD",fontWeight:600}},"\u23F3 O Gemini est\u00E1 ouvindo o v\u00EDdeo/podcast do YouTube e extraindo a transcri\u00E7\u00E3o + express\u00F5es (pode levar 10\u201330s)..."),
+            podLinkErr&&h("div",{style:{marginTop:8,padding:"7px 10px",borderRadius:8,background:"rgba(239,68,68,0.14)",border:"1px solid rgba(239,68,68,0.45)",fontSize:11,color:"#FCA5A5"}},podLinkErr),
+            podLinkInfo&&podLinkInfo.platform==="spotify"&&h("div",{style:{marginTop:10,padding:"10px 12px",borderRadius:10,background:T.card,border:"1px solid #22C55E55",fontSize:12}},
+              h("div",{style:{fontWeight:800,color:"#4ADE80",marginBottom:4}},"\u{1F3A7} Epis\u00F3dio identificado: "+podLinkInfo.title),
+              h("div",{style:{fontSize:11,color:T.textSec,lineHeight:1.5,marginBottom:8}},"O Spotify protege o \u00E1udio com DRM (nenhum app externo consegue baixar o \u00E1udio direto do link). Voc\u00EA tem 2 atalhos r\u00E1pidos:"),
+              h("div",{style:{display:"flex",gap:6,flexWrap:"wrap"}},
+                h("a",{href:podLinkInfo.ytSearchUrl,target:"_blank",rel:"noopener noreferrer",style:{padding:"6px 12px",borderRadius:8,background:"#EF4444",color:"#fff",textDecoration:"none",fontSize:11,fontWeight:700}},"\u25B6\uFE0F Achar esse epis\u00F3dio no YouTube"),
+                h("span",{style:{fontSize:11,color:T.textMuted,alignSelf:"center"}},"ou copie \"Mostrar transcri\u00E7\u00E3o\" no Spotify e cole na caixa abaixo \u2193")
+              )
+            ),
+            podLinkInfo&&podLinkInfo.platform==="youtube"&&h("div",{style:{marginTop:10,padding:"10px 12px",borderRadius:10,background:T.card,border:"1px solid rgba(139,92,246,0.45)",fontSize:12}},
+              h("div",{style:{fontWeight:800,color:"#A78BFA",marginBottom:4}},"\u2705 "+podLinkInfo.title),
+              podLinkInfo.summaryPt&&h("div",{style:{fontSize:11.5,color:T.text,lineHeight:1.5,marginBottom:8}},podLinkInfo.summaryPt),
+              podLinkInfo.expressions&&podLinkInfo.expressions.length>0&&h("div",null,
+                h("div",{style:{fontSize:10.5,fontWeight:800,color:"#60A5FA",marginBottom:5}},"\u{1F525} Express\u00F5es marcantes do epis\u00F3dio (toque em + para salvar no Vocab):"),
+                h("div",{style:{display:"flex",flexWrap:"wrap",gap:5}},
+                  podLinkInfo.expressions.map(function(ex, ei){
+                    return h("div",{key:ei,style:{display:"inline-flex",alignItems:"center",gap:5,padding:"4px 8px",borderRadius:9,background:T.bg,border:"1px solid "+T.border,fontSize:11}},
+                      h("span",{onClick:function(){openAiModal(ex.expr,"toPt");},style:{cursor:"pointer",fontWeight:700,color:T.accentLt}},ex.expr),
+                      ex.pt&&h("span",{style:{color:T.textSec}},"("+ex.pt+")"),
+                      h("button",{onClick:function(){quickImportReaderWord(ex.expr, "");},title:"Salvar express\u00E3o no Vocabul\u00E1rio",style:{padding:"1px 6px",borderRadius:6,border:"none",background:"#22C55E",color:"#fff",cursor:"pointer",fontSize:10,fontWeight:800}},"+")
+                    );
+                  })
+                )
+              )
+            )
+          ),
 
           // Input & Sample loader
           h("div",{style:{background:T.card,border:"1px solid "+T.border,borderRadius:14,padding:14,marginBottom:14}},
