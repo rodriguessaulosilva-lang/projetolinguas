@@ -64,6 +64,15 @@ td,th{vertical-align:top}
   .fc-match-grid{grid-template-columns:repeat(2,minmax(0,1fr))!important}
   .fc-tile{min-height:66px;font-size:12px;padding:8px 6px}
 }
+/* v47: Orbe Conversa ao Vivo (estilo Gemini Live) */
+@keyframes livePulse{0%{transform:scale(1);box-shadow:0 0 0 0 rgba(56,189,248,0.55)}70%{transform:scale(1.06);box-shadow:0 0 0 26px rgba(56,189,248,0)}100%{transform:scale(1);box-shadow:0 0 0 0 rgba(56,189,248,0)}}
+@keyframes liveListen{0%{transform:scale(1);box-shadow:0 0 0 0 rgba(34,197,94,0.6)}70%{transform:scale(1.08);box-shadow:0 0 0 30px rgba(34,197,94,0)}100%{transform:scale(1);box-shadow:0 0 0 0 rgba(34,197,94,0)}}
+@keyframes liveThink{0%{transform:rotate(0deg) scale(1)}50%{transform:rotate(180deg) scale(1.05)}100%{transform:rotate(360deg) scale(1)}}
+.live-orb{width:138px;height:138px;border-radius:50%;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer;border:none;color:#fff;font-weight:800;transition:transform .2s,background .3s;user-select:none}
+.live-orb-listening{background:radial-gradient(circle at 30% 30%,#34D399,#059669 65%,#065F46);animation:liveListen 1.5s infinite}
+.live-orb-speaking{background:radial-gradient(circle at 30% 30%,#60A5FA,#2563EB 65%,#1E3A8A);animation:livePulse 1.3s infinite}
+.live-orb-thinking{background:conic-gradient(from 0deg,#8B5CF6,#38BDF8,#EC4899,#8B5CF6);animation:liveThink 1.8s linear infinite}
+.live-orb-paused{background:radial-gradient(circle at 30% 30%,#475569,#1E293B);box-shadow:0 0 24px rgba(0,0,0,0.35)}
 </style>
 </head>
 <body>
@@ -1124,6 +1133,20 @@ function App() {
   const [timerTotalSec, setTimerTotalSec] = useState(900);
   const [alarmBanner, setAlarmBanner] = useState(null);
   var _lastAlarmMinRef = useRef("");
+
+  // v47: Modo Conversa ao Vivo (Mãos Livres estilo Gemini Live)
+  const [liveCallOpen, setLiveCallOpen] = useState(false);
+  const [liveState, setLiveState] = useState("paused"); // listening | thinking | speaking | paused
+  const [liveInterim, setLiveInterim] = useState("");
+  const [liveSec, setLiveSec] = useState(0);
+  const [liveMicLangMode, setLiveMicLangMode] = useState("target"); // target | pt
+  const [liveShowSubPt, setLiveShowSubPt] = useState(true);
+  var _liveActiveRef = useRef(false);
+  var _liveMsgsRef = useRef([]);
+  var _liveRecRef = useRef(null);
+  var _liveStartTsRef = useRef(0);
+  var _liveLangRef = useRef("en");
+  var _liveMicModeRef = useRef("target");
   const [isOffline, setIsOffline] = useState(function(){
     return (typeof navigator !== "undefined" && navigator.onLine === false);
   });
@@ -2701,6 +2724,229 @@ function App() {
     setChatMicOn(false);
   };
 
+  // === v47: Conversa ao Vivo (Mãos Livres estilo Gemini Live) ===
+  useEffect(function(){ _liveMsgsRef.current = chatMsgs; }, [chatMsgs]);
+  useEffect(function(){ _liveLangRef.current = lang; }, [lang]);
+  useEffect(function(){ _liveMicModeRef.current = liveMicLangMode; }, [liveMicLangMode]);
+
+  useEffect(function(){
+    if(!liveCallOpen) return;
+    var iv = setInterval(function(){
+      if(_liveStartTsRef.current) setLiveSec(Math.floor((Date.now() - _liveStartTsRef.current) / 1000));
+    }, 1000);
+    return function(){ clearInterval(iv); };
+  }, [liveCallOpen]);
+
+  var stopLiveRecOnly = function(){
+    if(_liveRecRef.current){
+      try { _liveRecRef.current.onend = null; _liveRecRef.current.abort(); } catch(e){}
+      _liveRecRef.current = null;
+    }
+  };
+
+  var stopLiveCall = function(saveToRoutine){
+    _liveActiveRef.current = false;
+    stopLiveRecOnly();
+    try { if(typeof window!=="undefined" && window.speechSynthesis) window.speechSynthesis.cancel(); } catch(e){}
+    releaseWakeLock();
+    if(saveToRoutine && _liveStartTsRef.current){
+      var mins = Math.max(1, Math.round((Date.now() - _liveStartTsRef.current) / 60000));
+      var curLg = _liveLangRef.current;
+      if(curLg === "en"){
+        updateTodayRoutine(function(r){ return Object.assign({}, r, {enMin: (r.enMin||0) + mins}); });
+      } else {
+        updateTodayRoutine(function(r){ var m=Object.assign({},r.micro); m[curLg]=true; return Object.assign({},r,{micro:m}); });
+      }
+      var turns = (_liveMsgsRef.current||[]).filter(function(m){return m.role==="user";}).length;
+      if(turns > 0){
+        var sc = getSceneObj(chatScene);
+        saveActivitySession({ type:"chat", mode:"\u{1F4DE} Ao Vivo \u00B7 "+sc.label+" ("+chatLevel+")", total:turns, correct:turns, pct:100, missed:[] });
+      }
+      markStudiedToday();
+    }
+    _liveStartTsRef.current = 0;
+    setLiveState("paused");
+    setLiveInterim("");
+    setLiveCallOpen(false);
+  };
+
+  var startLiveListen = function(){
+    if(!_liveActiveRef.current) return;
+    stopLiveRecOnly();
+    try { if(typeof window!=="undefined" && window.speechSynthesis) window.speechSynthesis.cancel(); } catch(e){}
+    var SR = (typeof window !== "undefined") && (window.SpeechRecognition || window.webkitSpeechRecognition);
+    if(!SR){
+      setChatErr("Microfone nativo não disponível neste navegador. Use Chrome/Safari atualizado.");
+      setLiveState("paused");
+      return;
+    }
+    try {
+      var rec = new SR();
+      var curLg = _liveLangRef.current;
+      rec.lang = _liveMicModeRef.current === "pt" ? "pt-BR" : (TTS_LANGS[curLg] || "en-US");
+      rec.interimResults = true;
+      rec.continuous = false;
+      rec.maxAlternatives = 1;
+      _liveRecRef.current = rec;
+      setLiveState("listening");
+      setLiveInterim("");
+      var finalCaptured = "";
+
+      rec.onresult = function(ev){
+        var interim = "";
+        for(var i = ev.resultIndex; i < ev.results.length; i++){
+          var tr = ev.results[i][0] ? ev.results[i][0].transcript : "";
+          if(ev.results[i].isFinal) finalCaptured += (finalCaptured ? " " : "") + tr;
+          else interim += tr;
+        }
+        setLiveInterim((finalCaptured + " " + interim).trim());
+      };
+
+      rec.onerror = function(ev){
+        var err = ev && ev.error;
+        if(err === "not-allowed" || err === "service-not-allowed"){
+          setChatErr("Permissão de microfone negada. Libere o microfone no navegador para usar a Conversa ao Vivo.");
+          _liveActiveRef.current = false;
+          setLiveState("paused");
+          return;
+        }
+        if(err === "no-speech" && _liveActiveRef.current){
+          setTimeout(function(){ if(_liveActiveRef.current) startLiveListen(); }, 350);
+          return;
+        }
+        if(err !== "aborted"){
+          setLiveState("paused");
+        }
+      };
+
+      rec.onend = function(){
+        _liveRecRef.current = null;
+        if(!_liveActiveRef.current) return;
+        var spoken = finalCaptured.trim();
+        if(spoken){
+          setLiveInterim("");
+          sendLiveTurn(spoken);
+        } else {
+          // Sem fala final captada: reabre suavemente
+          setTimeout(function(){ if(_liveActiveRef.current) startLiveListen(); }, 300);
+        }
+      };
+      rec.start();
+    } catch(e){
+      setLiveState("paused");
+    }
+  };
+
+  var sendLiveTurn = function(spokenText){
+    if(!_liveActiveRef.current) return;
+    var curLg = _liveLangRef.current;
+    var sc = getSceneObj(chatScene);
+    var langLabel = (LANG_META[curLg] && LANG_META[curLg].label) ? LANG_META[curLg].label : curLg;
+    var nextMsgs = (_liveMsgsRef.current || []).concat([{ role:"user", text:spokenText }]);
+    _liveMsgsRef.current = nextMsgs;
+    setChatMsgs(nextMsgs);
+    setLiveState("thinking");
+    setChatErr("");
+
+    var activeKey = String(geminiKey||"").trim();
+    if(!activeKey){
+      setChatErr("Ative sua chave gratuita do Gemini em ✨ Tutor IA → ⚙️ Chave Gemini para usar a Conversa ao Vivo.");
+      setLiveState("paused");
+      return;
+    }
+
+    var histStr = nextMsgs.slice(-10).map(function(m){
+      return (m.role==="user" ? "Aluno: " : "Tutor: ") + m.text;
+    }).join("\n");
+    var prompt = "Você está numa conversa por VOZ ao vivo (estilo Gemini Live) em " + langLabel + " com um aluno brasileiro nível " + chatLevel + ".\n" +
+      "Cenário: " + sc.label + " (" + sc.desc + ").\n" +
+      "Regras de voz ao vivo: seja caloroso, natural e conciso (1 a 2 frases curtas, fáceis de ouvir em voz alta, terminando com uma pergunta leve para manter o diálogo fluindo). Se o aluno misturar português ou perguntar como dizer algo, ajude naturalmente e continue em " + langLabel + ".\n" +
+      "Histórico:\n" + histStr + "\n\n" +
+      "Responda APENAS JSON válido (sem markdown): {\"reply\":\"resposta falada natural em " + langLabel + "\",\"pt\":\"tradução natural em português\",\"correction\":\"se houve erro na frase do aluno, dica curta em 1 frase em PT; senão vazio\",\"tip\":\"ideia curta (até 7 palavras) em " + langLabel + " para o aluno responder\"}";
+
+    callGeminiApi(prompt, activeKey).then(function(res){
+      if(!_liveActiveRef.current) return;
+      var raw = String(res.text||"").trim().replace(/^```json\s*/i,"").replace(/^```\s*/i,"").replace(/\s*```$/i,"").trim();
+      var m = raw.match(/\{[\s\S]*\}/);
+      var aiMsg = { role:"ai", text:raw, pt:"", correction:"", tip:"" };
+      if(m){
+        try {
+          var j = JSON.parse(m[0]);
+          aiMsg = {
+            role:"ai",
+            text: String(j.reply || raw),
+            pt: String(j.pt || ""),
+            correction: String(j.correction || ""),
+            tip: String(j.tip || "")
+          };
+        } catch(e){}
+      }
+      var updated = nextMsgs.concat([aiMsg]);
+      _liveMsgsRef.current = updated;
+      setChatMsgs(updated);
+      setLiveState("speaking");
+      speakUtterancePromise(aiMsg.text, curLg, 1.0, 1.0).then(function(){
+        if(_liveActiveRef.current) {
+          setTimeout(function(){ if(_liveActiveRef.current) startLiveListen(); }, 260);
+        }
+      });
+    }).catch(function(err){
+      if(!_liveActiveRef.current) return;
+      setChatErr("Falha ao falar com o Gemini (" + (err&&err.message?err.message.slice(0,80):"erro") + "). Toque na orbe para tentar novamente.");
+      setLiveState("paused");
+    });
+  };
+
+  var startLiveCall = function(){
+    setChatErr("");
+    if(!String(geminiKey||"").trim()){
+      setShowAiModal(true);
+      setAiShowKey(true);
+      return;
+    }
+    stopChatMic();
+    stopPodcast();
+    stopSeqAudio();
+    requestWakeLock();
+    _liveActiveRef.current = true;
+    _liveStartTsRef.current = Date.now();
+    setLiveSec(0);
+    setLiveCallOpen(true);
+
+    var curLg = lang;
+    var sc = getSceneObj(chatScene);
+    var curMsgs = chatMsgs.slice();
+    if(curMsgs.length === 0){
+      var op = (sc.openers && sc.openers[curLg]) || sc.openers.en;
+      var initMsg = { role:"ai", text:op.text, pt:op.pt, correction:"", tip:"" };
+      curMsgs = [initMsg];
+      _liveMsgsRef.current = curMsgs;
+      setChatMsgs(curMsgs);
+      setLiveState("speaking");
+      speakUtterancePromise(op.text, curLg, 1.0, 1.0).then(function(){
+        if(_liveActiveRef.current) setTimeout(function(){ if(_liveActiveRef.current) startLiveListen(); }, 250);
+      });
+    } else {
+      startLiveListen();
+    }
+  };
+
+  var handleLiveOrbTap = function(){
+    if(liveState === "speaking"){
+      // Barge-in: interrompe a IA e já começa a ouvir você!
+      try { if(typeof window!=="undefined" && window.speechSynthesis) window.speechSynthesis.cancel(); } catch(e){}
+      _liveActiveRef.current = true;
+      startLiveListen();
+    } else if(liveState === "listening"){
+      stopLiveRecOnly();
+      _liveActiveRef.current = false;
+      setLiveState("paused");
+    } else if(liveState === "paused"){
+      _liveActiveRef.current = true;
+      startLiveListen();
+    }
+  };
+
   var toggleChatMic = function(){
     setChatErr("");
     if(chatMicOn){ stopChatMic(); return; }
@@ -4116,7 +4362,7 @@ function App() {
   var langNotes = Object.keys(notes).length;
   var learnedCount = W.filter(function(w){return getStatus(w[0])==="learned";}).length;
   var reviewCount = W.filter(function(w){return getStatus(w[0])==="review";}).length;
-  var changeLang = function(l) { clearQuizTimers(); clearFlashTimers(); stopSeqAudio(); stopPronunciation(); stopPodcast(); stopChatMic(); setShowMoreMenu(false); setReaderPlayingIdx(-1); setReaderTrans({}); setPodQueue([]); setChatMsgs([]); setWrDeck([]); setWrSummary(null); setLang(l); setCat("all"); setSearch(""); setPage(1); setTab("vocab"); setDlgSelected(null); setListenIdx(0); setListenReveal(0); setListenAns(null); setListenScore({ok:0,total:0}); setListenMissed([]); setQuizMode(null); setQuizQ(null); setQuizSummary(null); setFlashDeck([]); setFlashSummary(null); var nt = (LD[l]&&LD[l].phrases) ? Object.keys(LD[l].phrases)[0] : ""; if(nt) setTense(nt); };
+  var changeLang = function(l) { clearQuizTimers(); clearFlashTimers(); stopSeqAudio(); stopPronunciation(); stopPodcast(); stopChatMic(); stopLiveCall(false); setShowMoreMenu(false); setReaderPlayingIdx(-1); setReaderTrans({}); setPodQueue([]); setChatMsgs([]); setWrDeck([]); setWrSummary(null); setLang(l); setCat("all"); setSearch(""); setPage(1); setTab("vocab"); setDlgSelected(null); setListenIdx(0); setListenReveal(0); setListenAns(null); setListenScore({ok:0,total:0}); setListenMissed([]); setQuizMode(null); setQuizQ(null); setQuizSummary(null); setFlashDeck([]); setFlashSummary(null); var nt = (LD[l]&&LD[l].phrases) ? Object.keys(LD[l].phrases)[0] : ""; if(nt) setTense(nt); };
 
   var HOMO = hasHomo?LD[lang].homo:[];
   var PHRASES = hasPhrases?LD[lang].phrases:{};
@@ -4161,6 +4407,7 @@ function App() {
     stopPronunciation();
     stopPodcast();
     stopChatMic();
+    stopLiveCall(false);
     setShowMoreMenu(false);
     setTab(id);
   };
@@ -4170,7 +4417,7 @@ function App() {
       h("div",{style:{maxWidth:1400,margin:"0 auto"}},
         h("div",{style:{display:"flex",alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",gap:6,marginBottom:6}},
           h("div",null,
-            h("div",{className:"app-title",style:{fontWeight:800,fontSize:17,color:T.accentLt}},"\u{1F30D} Projeto L\u00EDnguas ",h("span",{style:{fontSize:9,color:T.textMuted,fontWeight:400}},"v46")),
+            h("div",{className:"app-title",style:{fontWeight:800,fontSize:17,color:T.accentLt}},"\u{1F30D} Projeto L\u00EDnguas ",h("span",{style:{fontSize:9,color:T.textMuted,fontWeight:400}},"v47")),
             h("div",{className:"header-sub",style:{fontSize:10,color:T.textMuted}},"\u{1F464} "+profileName+" \u00B7 "+totalNotes+" anota\u00E7\u00F5es")
           ),
           h("div",{style:{display:"flex",gap:5,alignItems:"center"}},
@@ -6146,7 +6393,10 @@ function App() {
               h("h2",{style:{margin:0,fontSize:18,fontWeight:800,color:T.accentLt}},"\u{1F4AC} Conversa\u00E7\u00E3o Livre IA ("+LANG_META[lang].flag+" "+LANG_META[lang].label+")"),
               h("div",{style:{fontSize:12,color:T.textSec}},"Converse livremente por texto ou microfone com corre\u00E7\u00E3o discreta em portugu\u00EAs e \u00E1udio nativo.")
             ),
-            !geminiKey&&h("button",{onClick:function(){setShowAiModal(true);setAiShowKey(true);},style:{padding:"6px 12px",borderRadius:8,border:"none",background:"linear-gradient(135deg,#6366F1,#8B5CF6)",color:"#fff",cursor:"pointer",fontSize:11,fontWeight:700}},"\u2699\uFE0F Ativar Gemini Gr\u00E1tis")
+            h("div",{style:{display:"flex",gap:6,alignItems:"center",flexWrap:"wrap"}},
+              h("button",{onClick:startLiveCall,style:{padding:"8px 14px",borderRadius:12,border:"none",background:"linear-gradient(135deg,#10B981,#0EA5E9)",color:"#fff",cursor:"pointer",fontSize:12,fontWeight:800,boxShadow:"0 4px 14px rgba(16,185,129,0.38)",display:"flex",alignItems:"center",gap:6}},"\u{1F4DE} Conversa ao Vivo"),
+              !geminiKey&&h("button",{onClick:function(){setShowAiModal(true);setAiShowKey(true);},style:{padding:"6px 12px",borderRadius:8,border:"none",background:"linear-gradient(135deg,#6366F1,#8B5CF6)",color:"#fff",cursor:"pointer",fontSize:11,fontWeight:700}},"\u2699\uFE0F Ativar Gemini Gr\u00E1tis")
+            )
           ),
 
           // Scenario & Level bar
@@ -6187,7 +6437,10 @@ function App() {
               h("div",{style:{fontSize:30,marginBottom:6}},sc.icon),
               h("div",{style:{fontSize:15,fontWeight:800,color:T.text,marginBottom:4}},sc.label+" \u00B7 "+LANG_META[lang].label+" ("+chatLevel+")"),
               h("div",{style:{fontSize:12,color:T.textSec,marginBottom:14}},sc.desc),
-              h("button",{onClick:function(){startNewChat(chatScene, lang);},style:{padding:"10px 22px",borderRadius:10,border:"none",background:"linear-gradient(135deg,#6366F1,#8B5CF6)",color:"#fff",cursor:"pointer",fontSize:13,fontWeight:700}},"\u25B6\uFE0F Iniciar Conversa")
+              h("div",{style:{display:"flex",gap:8,justifyContent:"center",flexWrap:"wrap"}},
+                h("button",{onClick:startLiveCall,style:{padding:"11px 22px",borderRadius:12,border:"none",background:"linear-gradient(135deg,#10B981,#0EA5E9)",color:"#fff",cursor:"pointer",fontSize:13,fontWeight:800,boxShadow:"0 4px 14px rgba(16,185,129,0.35)"}},"\u{1F4DE} Conversa ao Vivo (M\u00E3os Livres)"),
+                h("button",{onClick:function(){startNewChat(chatScene, lang);},style:{padding:"11px 18px",borderRadius:12,border:"1px solid "+T.border,background:T.bg,color:T.text,cursor:"pointer",fontSize:13,fontWeight:700}},"\u270D\uFE0F Chat por Texto")
+              )
             ) : chatMsgs.map(function(m, mi){
               var isUser = m.role === "user";
               var tokens = String(m.text||"").split(/(\s+)/);
@@ -6773,6 +7026,86 @@ function App() {
           )
         )
       ),
+
+      liveCallOpen&&(function(){
+        var sc = getSceneObj(chatScene);
+        var lm = LANG_META[lang];
+        var lastAi = null;
+        for(var k=chatMsgs.length-1; k>=0; k--){ if(chatMsgs[k].role==="ai"){ lastAi = chatMsgs[k]; break; } }
+        var lastUser = null;
+        for(var k2=chatMsgs.length-1; k2>=0; k2--){ if(chatMsgs[k2].role==="user"){ lastUser = chatMsgs[k2]; break; } }
+        var lmm = String(Math.floor(liveSec/60)).padStart(2,"0");
+        var lss = String(liveSec%60).padStart(2,"0");
+        var orbCls = "live-orb " + (liveState==="listening" ? "live-orb-listening" : liveState==="speaking" ? "live-orb-speaking" : liveState==="thinking" ? "live-orb-thinking" : "live-orb-paused");
+        var orbIcon = liveState==="listening" ? "\u{1F3A4}" : liveState==="speaking" ? "\u{1F50A}" : liveState==="thinking" ? "\u2728" : "\u25B6\uFE0F";
+        var orbTxt = liveState==="listening" ? "Ouvindo..." : liveState==="speaking" ? "Falando..." : liveState==="thinking" ? "Pensando..." : "Toque p/ falar";
+        var aiTokens = lastAi ? String(lastAi.text||"").split(/(\s+)/) : [];
+
+        return h("div",{style:{position:"fixed",inset:0,zIndex:1250,background:"radial-gradient(circle at 50% 22%,#1E293B 0%,#0B1120 70%,#050814 100%)",color:"#F8FAFC",display:"flex",flexDirection:"column",justifyContent:"space-between",padding:"18px 16px 24px",overflowY:"auto"}},
+          // Top bar
+          h("div",{style:{maxWidth:620,width:"100%",margin:"0 auto",display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,flexWrap:"wrap"}},
+            h("div",null,
+              h("div",{style:{fontSize:15,fontWeight:800,color:"#38BDF8"}},"\u{1F4DE} Conversa ao Vivo \u00B7 "+lm.flag+" "+lm.label),
+              h("div",{style:{fontSize:11,color:"#94A3B8"}},sc.icon+" "+sc.label+" \u00B7 N\u00EDvel "+chatLevel+" \u00B7 \u23F1\uFE0F "+lmm+":"+lss)
+            ),
+            h("div",{style:{display:"flex",gap:6,alignItems:"center"}},
+              h("button",{onClick:function(){setLiveShowSubPt(!liveShowSubPt);},style:{padding:"5px 10px",borderRadius:8,border:"1px solid #334155",background:"rgba(30,41,59,0.8)",color:"#CBD5E1",cursor:"pointer",fontSize:11,fontWeight:600}},liveShowSubPt?"PT ON":"PT OFF"),
+              h("button",{onClick:function(){stopLiveCall(true);},style:{padding:"6px 12px",borderRadius:9,border:"none",background:"#EF4444",color:"#fff",cursor:"pointer",fontSize:12,fontWeight:800}},"\u{1F4F5} Encerrar")
+            )
+          ),
+
+          // Center Orb + Subtitles
+          h("div",{style:{maxWidth:600,width:"100%",margin:"16px auto",display:"flex",flexDirection:"column",alignItems:"center",textAlign:"center",gap:16}},
+            h("button",{className:orbCls,onClick:handleLiveOrbTap,title:"Toque para pausar, retomar ou interromper a fala"},
+              h("span",{style:{fontSize:40,lineHeight:1.1}},orbIcon),
+              h("span",{style:{fontSize:12,marginTop:6,letterSpacing:0.3}},orbTxt)
+            ),
+            h("div",{style:{fontSize:11,color:"#94A3B8"}},
+              liveState==="speaking" ? "Toque na orbe para interromper e responder agora" :
+              liveState==="listening" ? "Fale naturalmente \u2014 ao pausar, envia sozinho!" :
+              liveState==="thinking" ? "Gerando resposta natural em "+lm.label+"..." :
+              "Toque na orbe para voltar a ouvir"
+            ),
+
+            // O que você está falando em tempo real
+            (liveInterim || (lastUser && liveState==="thinking")) && h("div",{style:{background:"rgba(59,130,246,0.16)",border:"1px solid rgba(96,165,250,0.45)",borderRadius:12,padding:"10px 14px",width:"100%",fontSize:14,color:"#E0F2FE",fontStyle:liveInterim?"italic":"normal"}},
+              h("span",{style:{fontSize:10,fontWeight:800,color:"#60A5FA",display:"block",marginBottom:2}},"\u{1F3A4} VOC\u00CA:"),
+              liveInterim || (lastUser && lastUser.text)
+            ),
+
+            chatErr && h("div",{style:{background:"rgba(239,68,68,0.18)",border:"1px solid #EF4444",borderRadius:10,padding:"8px 12px",fontSize:12,color:"#FCA5A5",width:"100%"}},chatErr),
+
+            // Última resposta da IA (com palavras clicáveis p/ Extra Rico)
+            lastAi && h("div",{style:{background:"rgba(15,23,42,0.85)",border:"1px solid #334155",borderRadius:16,padding:"14px 16px",width:"100%",textAlign:"left"}},
+              h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:6}},
+                h("span",{style:{fontSize:10,fontWeight:800,color:"#A78BFA"}},"\u2728 TUTOR "+lm.label.toUpperCase()+" (toque numa palavra p/ Extra Rico)"),
+                h("button",{onClick:function(){speakInLang(lastAi.text,"lv_rep",lang,false);},style:{padding:"3px 8px",borderRadius:6,border:"1px solid #334155",background:"#1E293B",color:"#60A5FA",cursor:"pointer",fontSize:11}},"\u{1F50A} Repetir")
+              ),
+              h("div",{style:{fontSize:17,fontWeight:700,lineHeight:1.5,color:"#F8FAFC"}},
+                aiTokens.map(function(tok, ti){
+                  var clean = tok.replace(/^[^a-zA-Z\u00C0-\u017F']+|[^a-zA-Z\u00C0-\u017F']+$/g,"");
+                  if(!clean) return tok;
+                  return h("span",{key:ti,className:"dlg-word",onClick:function(){stopLiveRecOnly(); _liveActiveRef.current=false; setLiveState("paused"); openAiModal(clean,"toPt");},title:"Abrir Extra Rico de \""+clean+"\""},tok);
+                })
+              ),
+              liveShowSubPt && lastAi.pt && h("div",{style:{fontSize:12,color:"#94A3B8",marginTop:7,paddingTop:7,borderTop:"1px dashed #334155"}},"\u{1F1E7}\u{1F1F7} "+lastAi.pt),
+              lastAi.correction && h("div",{style:{marginTop:8,padding:"7px 10px",borderRadius:9,background:"rgba(245,158,11,0.16)",border:"1px solid rgba(245,158,11,0.45)",fontSize:12,color:"#FDE68A"}},h("strong",null,"\u{1F4A1} Ajuste natural: "),lastAi.correction),
+              lastAi.tip && h("div",{style:{marginTop:6,fontSize:12,color:"#93C5FD"}},"\u{1F4AC} Ideia p/ responder: ",h("strong",{style:{color:"#C4B5FD"}},lastAi.tip))
+            )
+          ),
+
+          // Bottom controls
+          h("div",{style:{maxWidth:600,width:"100%",margin:"0 auto",display:"flex",justifyContent:"center",gap:8,flexWrap:"wrap"}},
+            h("button",{onClick:function(){
+              var nm = liveMicLangMode === "target" ? "pt" : "target";
+              setLiveMicLangMode(nm);
+              _liveMicModeRef.current = nm;
+              if(liveState === "listening") startLiveListen();
+            },style:{padding:"9px 14px",borderRadius:12,border:"1px solid #334155",background:"rgba(30,41,59,0.9)",color:"#E2E8F0",cursor:"pointer",fontSize:12,fontWeight:700}},liveMicLangMode==="target"?(lm.flag+" Ouvindo em "+lm.label):"\u{1F1E7}\u{1F1F7} Ouvindo em Portugu\u00EAs (d\u00FAvida)"),
+            h("button",{onClick:function(){stopLiveCall(true);},style:{padding:"9px 18px",borderRadius:12,border:"none",background:"#16A34A",color:"#fff",cursor:"pointer",fontSize:12,fontWeight:800}},"\u2705 Salvar na Rotina e Sair")
+          )
+        );
+      })(),
 
       alarmBanner&&h("div",{style:{position:"fixed",top:14,left:"50%",transform:"translateX(-50%)",zIndex:1300,background:"linear-gradient(135deg,#4F46E5,#0EA5E9)",color:"#fff",padding:"12px 18px",borderRadius:14,boxShadow:"0 10px 32px rgba(0,0,0,0.45)",display:"flex",alignItems:"center",gap:12,maxWidth:"92vw"}},
         h("span",{style:{fontSize:22}},"\u{1F514}"),
